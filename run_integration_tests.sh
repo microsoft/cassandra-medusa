@@ -27,6 +27,7 @@ IBM="no"
 MINIO="no"
 LOGGING_FLAGS=""
 COVERAGE="yes"
+EXCLUDE_PITR=""
 
 while test $# -gt 0; do
   case "$1" in
@@ -45,6 +46,7 @@ while test $# -gt 0; do
       echo "--minio                                     Include MinIO in the storage backends"
       echo "--cassandra-version                         Cassandra version to test"
       echo "--no-coverage                               Disable coverage evaluation"
+      echo "--exclude-pitr                              Skip the scenarios tagged @pitr"
       echo "-v                                          Verbose output (logging won't be captured by behave)"
       exit 0
       ;;
@@ -103,6 +105,10 @@ while test $# -gt 0; do
       COVERAGE="no"
       shift
       ;;
+    --exclude-pitr)
+      EXCLUDE_PITR="--tags=-@pitr"
+      shift
+      ;;
     *)
       break
       ;;
@@ -124,6 +130,16 @@ then
         STORAGE_TAGS="@s3"
     else
         STORAGE_TAGS="${STORAGE_TAGS},@s3"
+    fi
+    # we will also enable the DSE IT if a) we dont have java 11 and b) we dont have minio
+    java -version 2>&1 | grep version | grep -q 11
+    if [ $? -ne 0 ]; then
+      # we're NOT having java 11, we can proceed
+      echo ${STORAGE_TAGS} | grep -q minio
+      if [ $? -eq 1 ]; then
+        # we dont have minio either, we can proceed
+        STORAGE_TAGS="${STORAGE_TAGS},@dse"
+      fi
     fi
 fi
 
@@ -177,7 +193,7 @@ fi
 
 if [ "$COVERAGE" == "yes" ]
 then
-    PYTHONPATH=../.. poetry run coverage run --source='../../medusa' -m behave --stop $SCENARIO --tags=$STORAGE_TAGS $LOGGING $CASSANDRA_VERSION_FLAG
+    PYTHONPATH=../.. poetry run coverage run --source='../../medusa' -m behave --stop $SCENARIO --tags=$STORAGE_TAGS $EXCLUDE_PITR $LOGGING $CASSANDRA_VERSION_FLAG
 else
-    PYTHONPATH=../.. poetry run behave --stop $SCENARIO --tags=$STORAGE_TAGS $LOGGING $CASSANDRA_VERSION_FLAG
+    PYTHONPATH=../.. poetry run behave --stop $SCENARIO --tags=$STORAGE_TAGS $EXCLUDE_PITR $LOGGING $CASSANDRA_VERSION_FLAG
 fi

@@ -23,8 +23,11 @@ from medusa.service.grpc import medusa_pb2_grpc
 
 
 class Client:
-    def __init__(self, target, channel_options=[]):
-        self.channel = grpc.aio.insecure_channel(target, options=channel_options)
+    def __init__(self, target, channel_options=[], tls_credentials=None):
+        if tls_credentials:
+            self.channel = grpc.aio.secure_channel(target, tls_credentials, options=channel_options)
+        else:
+            self.channel = grpc.aio.insecure_channel(target, options=channel_options)
 
     async def health_check(self):
         try:
@@ -104,7 +107,7 @@ class Client:
     async def backup_exists(self, name):
         try:
             backups = await self.get_backups()
-            for backup in list(backups):
+            for backup in backups:
                 if backup.backupName == name:
                     return True
             return False
@@ -120,4 +123,21 @@ class Client:
             return resp
         except grpc.RpcError as e:
             logging.error("Failed to purge backups due to error: {}".format(e))
+            return None
+
+    async def get_commitlog_archive_status(self):
+        try:
+            stub = medusa_pb2_grpc.MedusaStub(self.channel)
+            return await stub.GetCommitLogArchiveStatus(medusa_pb2.GetCommitLogArchiveStatusRequest())
+        except grpc.RpcError as e:
+            logging.error("Failed to get the commitlog archive status due to error: {}".format(e))
+            return None
+
+    async def prepare_pitr_restore(self, target_timestamp, datacenter=""):
+        try:
+            stub = medusa_pb2_grpc.MedusaStub(self.channel)
+            request = medusa_pb2.PreparePitrRestoreRequest(targetTimestamp=target_timestamp, datacenter=datacenter)
+            return await stub.PreparePitrRestore(request)
+        except grpc.RpcError as e:
+            logging.error("Failed to prepare PITR restore to {} due to error: {}".format(target_timestamp, e))
             return None
