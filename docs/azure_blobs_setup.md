@@ -49,6 +49,9 @@ To have Medusa use the managed identity, you need to set the `AZURE_STORAGE_ACCO
 export AZURE_STORAGE_ACCOUNT=<account_name>
 ```
 
+The credentials-file workflow above remains supported, including `identity_config.mi_res_id`.
+An optional `blob_url` field in that JSON file overrides the constructed storage endpoint.
+
 In the `medusa.ini` file, set only the `bucket_name` to your container name. You should see log lines like these if everything is working as expected:
 
 ```

@@ -100,14 +100,28 @@ transfer_max_bandwidth = 50MB/s
 ; Each group of concurrently processed files has to have all files processed before the next group starts
 ; (so the groups are synchronous, example).
 ; Then there is the storage-provider specific behaviour:
-; - For Google, it has no extra meaning. 
-; - For Azure, we pass it to the SDK library we use if the file is bigger than the multipart threshold (100MB in your case). 
-; - For S3, this controls the size of the executor we submit transfer tasks into. We do not propagate is to the 
-;   boto's concurrency parameter.
+; - For Google, we create a Semaphone to retrict the number of
+;   concurrent uploads and downloads of GCS objects.
+; - For Azure, we pass it to the SDK library we use if the file is bigger than the multipart threshold.
+; - For S3, this controls the size of the executor we submit transfer tasks into.
 concurrent_transfers = 1
 
-; Size over which S3 uploads will be using the awscli with multi part uploads. Defaults to 100MB.
-multi_part_upload_threshold = 104857600
+; Minimum size above which S3 uploads use multipart.
+; Also determines the checksum algorithm used for verification.
+; Accepts a human-readable size (20MB) or, for backward compatibility, a raw byte count
+; (20971520). Defaults to 20MB.
+multi_part_upload_threshold = 20MB
+
+; Chunk size for multipart uploads. Defaults to 50MB.
+; For large SSTables (tens or hundreds of GB), increasing this reduces the number of parts
+; and can improve throughput on high-bandwidth connections.
+;multipart_chunksize = 50MB
+
+; S3 only: number of threads boto3 uses per file to upload/download multipart chunks in parallel.
+; Total S3 connections held open = concurrent_transfers * multipart_max_concurrency + 10.
+; Increase for large SSTables on high-bandwidth connections. Default 4 (conservative).
+; boto3 default is 10.
+;multipart_max_concurrency = 4
 
 ; GC grace period for backed up files. Prevents race conditions between purge and running backups
 backup_grace_period_in_days = 10
@@ -115,7 +129,7 @@ backup_grace_period_in_days = 10
 ; When not using sstableloader to restore data on a node, Medusa will copy snapshot files from a
 ; temporary location into the cassandra data directroy. Medusa will then attempt to change the
 ; ownership of the snapshot files so the cassandra user can access them.
-; Depending on how users/file permissions are set up on the cassandra instance, the medusa user 
+; Depending on how users/file permissions are set up on the cassandra instance, the medusa user
 ; may need elevated permissions to manipulate the files in the cassandra data directory.
 ;
 ; This option does NOT replace the `use_sudo` option under the 'cassandra' section!
@@ -136,6 +150,19 @@ backup_grace_period_in_days = 10
 
 [monitoring]
 ;monitoring_provider = <Provider used for sending metrics. Currently just "local">
+; Prometheus /metrics endpoint of the gRPC server (commitlog archiver metrics and process metrics).
+; Disabled while prometheus_port is unset. If the port cannot be bound, or the TLS settings below are incomplete or
+; cannot be loaded, the gRPC server fails to start.
+;prometheus_port = 9500
+; Address the endpoint listens on. Defaults to 0.0.0.0
+;prometheus_address = 0.0.0.0
+; Serve /metrics over HTTPS (TLS 1.2 or later) when both are set. PEM files; relative paths are resolved against
+; the working directory of the gRPC server, so prefer absolute paths.
+;prometheus_tls_cert = /etc/medusa/metrics/tls.crt
+;prometheus_tls_key = /etc/medusa/metrics/tls.key
+; CA (PEM) used to verify client certificates. When set, scrapers must present a certificate signed by it (mutual TLS).
+; Requires prometheus_tls_cert and prometheus_tls_key.
+;prometheus_ca_cert = /etc/medusa/metrics/ca.crt
 
 [ssh]
 ;username = <SSH username to use for restoring clusters>

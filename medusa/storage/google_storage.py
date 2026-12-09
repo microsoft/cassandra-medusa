@@ -14,6 +14,7 @@
 # limitations under the License.
 import pathlib
 
+import asyncio
 import aiohttp
 import base64
 import datetime
@@ -59,6 +60,24 @@ class GoogleStorage(AbstractStorage):
 
         self.read_timeout = int(config.read_timeout) if 'read_timeout' in dir(config) and config.read_timeout else None
 
+        # in google's case (or rather the SDK we use when talking to it)
+        # the chunk size is only relevant for downloads. uploads are handled automatically, internally
+        multipart_chunksize = config.get('multipart_chunksize') \
+            if hasattr(config, 'get') else config.multipart_chunksize \
+            if 'multipart_chunksize' in dir(config) else None
+        if multipart_chunksize:
+            self.multipart_chunksize_bytes = AbstractStorage._human_size_to_bytes(multipart_chunksize)
+        else:
+            self.multipart_chunksize_bytes = DOWNLOAD_STREAM_CONSUMPTION_CHUNK_SIZE
+        logging.debug('GCS download chunk size: {} bytes'.format(self.multipart_chunksize_bytes))
+
+        concurrent_transfers = int(config.concurrent_transfers) if 'concurrent_transfers' in dir(config) else 0
+        if concurrent_transfers > 0:
+            logging.debug('Using concurrent transfers: {}'.format(concurrent_transfers))
+            self.semaphore = asyncio.Semaphore(concurrent_transfers)
+        else:
+            self.semaphore = None
+
         super().__init__(config)
 
     def connect(self):
@@ -91,7 +110,7 @@ class GoogleStorage(AbstractStorage):
             AbstractBlob(
                 o['name'],
                 int(o['size']),
-                o['md5Hash'],
+                o.get('md5Hash'),
                 # datetime comes as a string like 2023-08-31T14:23:24.957Z
                 datetime.datetime.strptime(o['timeCreated'], '%Y-%m-%dT%H:%M:%S.%fZ'),
                 o['storageClass']
@@ -133,21 +152,28 @@ class GoogleStorage(AbstractStorage):
     @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
     async def _upload_object(self, data: io.BytesIO, object_key: str, headers: t.Dict[str, str]) -> AbstractBlob:
         self._ensure_session()
-        logging.debug(
-            '[Storage] Uploading object from stream -> gcs://{}/{}'.format(
-                self.config.bucket_name, object_key
-            )
-        )
+        if self.semaphore:
+            await self.semaphore.acquire()
 
-        resp = await self.gcs_storage.upload(
-            bucket=self.bucket_name,
-            object_name=object_key,
-            file_data=data,
-            force_resumable_upload=True,
-            timeout=None,
-        )
+        try:
+            logging.debug(
+                '[Storage] Uploading object from stream -> gcs://{}/{}'.format(
+                    self.config.bucket_name, object_key
+                )
+            )
+            resp = await self.gcs_storage.upload(
+                bucket=self.bucket_name,
+                object_name=object_key,
+                file_data=data,
+                force_resumable_upload=True,
+                timeout=None,
+            )
+        finally:
+            if self.semaphore:
+                self.semaphore.release()
+
         return AbstractBlob(
-            resp['name'], int(resp['size']), resp['md5Hash'], resp['timeCreated'], None
+            resp['name'], int(resp['size']), resp.get('md5Hash'), resp['timeCreated'], None
         )
 
     @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
@@ -161,13 +187,14 @@ class GoogleStorage(AbstractStorage):
         src_path = Path(src)
         file_path = AbstractStorage.path_maybe_with_parent(dest, src_path)
 
-        logging.debug(
-            '[Storage] Downloading gcs://{}/{} -> {}'.format(
-                self.config.bucket_name, object_key, file_path
-            )
-        )
-
+        if self.semaphore:
+            await self.semaphore.acquire()
         try:
+            logging.debug(
+                '[Storage] Downloading gcs://{}/{} -> {}'.format(
+                    self.config.bucket_name, object_key, file_path
+                )
+            )
             stream = await self.gcs_storage.download_stream(
                 bucket=self.bucket_name,
                 object_name=object_key,
@@ -176,7 +203,7 @@ class GoogleStorage(AbstractStorage):
             Path(file_path).parent.mkdir(parents=True, exist_ok=True)
             async with aiofiles.open(file_path, 'wb') as f:
                 while True:
-                    chunk = await stream.read(DOWNLOAD_STREAM_CONSUMPTION_CHUNK_SIZE)
+                    chunk = await stream.read(self.multipart_chunksize_bytes)
                     if not chunk:
                         break
                     await f.write(chunk)
@@ -186,6 +213,9 @@ class GoogleStorage(AbstractStorage):
             if cre.status == 404:
                 raise ObjectDoesNotExistError('Object {} does not exist'.format(object_key))
             raise cre
+        finally:
+            if self.semaphore:
+                self.semaphore.release()
 
     async def _stat_blob(self, object_key: str) -> AbstractBlob:
         self._ensure_session()
@@ -197,7 +227,7 @@ class GoogleStorage(AbstractStorage):
         return AbstractBlob(
             blob['name'],
             int(blob['size']),
-            blob['md5Hash'],
+            blob.get('md5Hash'),
             # datetime comes as a string like 2023-08-31T14:23:24.957Z
             datetime.datetime.strptime(blob['timeCreated'], '%Y-%m-%dT%H:%M:%S.%fZ'),
             blob['storageClass']
@@ -241,7 +271,7 @@ class GoogleStorage(AbstractStorage):
                     force_resumable_upload=True,
                     timeout=None,
                 )
-        mo = ManifestObject(resp['name'], int(resp['size']), resp['md5Hash'])
+        mo = ManifestObject(resp['name'], int(resp['size']), resp.get('md5Hash'))
         return mo
 
     async def _get_object(self, object_key: str) -> AbstractBlob:
@@ -283,7 +313,8 @@ class GoogleStorage(AbstractStorage):
         )
 
     @staticmethod
-    def file_matches_storage(src: pathlib.Path, cached_item: ManifestObject, threshold=None, enable_md5_checks=False):
+    def file_matches_storage(src: pathlib.Path, cached_item: ManifestObject, threshold=None, enable_md5_checks=False,
+                             chunk_size=None):
         return GoogleStorage.compare_with_manifest(
             actual_size=src.stat().st_size,
             size_in_manifest=cached_item.size,
@@ -294,7 +325,7 @@ class GoogleStorage(AbstractStorage):
     @staticmethod
     def compare_with_manifest(actual_size, size_in_manifest, actual_hash=None, hash_in_manifest=None, threshold=None):
         sizes_match = actual_size == size_in_manifest
-        if not actual_hash:
+        if not actual_hash or not hash_in_manifest:
             return sizes_match
 
         actual_equals_encoded_in_manifest = actual_hash == base64.b64decode(hash_in_manifest).hex()

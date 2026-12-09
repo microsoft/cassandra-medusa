@@ -5,17 +5,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import os
+from pathlib import Path
 import tempfile
 import unittest
 
+import aiofiles.threadpool
+from unittest.mock import AsyncMock, MagicMock, patch
+
 from azure.core.credentials import AzureNamedKeyCredential
-from azure.identity import DefaultAzureCredential
+from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
 
 from medusa.storage.azure_storage import AzureStorage
 from tests.storage.abstract_storage_test import AttributeDict
-from azure.identity import ManagedIdentityCredential
-from azure.core.credentials import AzureNamedKeyCredential
 
 
 class AzureStorageTest(unittest.TestCase):
@@ -92,7 +95,6 @@ class AzureStorageTest(unittest.TestCase):
                 azure_storage.azure_blob_service_url
             )
 
-<<<<<<< HEAD
     def test_credentials_with_blob_url(self):
         credentials_file_content_with_identity_config = """
         {
@@ -142,7 +144,7 @@ class AzureStorageTest(unittest.TestCase):
             })
             azure_storage = AzureStorage(config)
             self.assertTrue(isinstance(azure_storage.credentials, ManagedIdentityCredential))
-=======
+
     def test_use_default_azure_credentials(self):
         config = AttributeDict({
             'region': 'region-from-config',
@@ -154,12 +156,278 @@ class AzureStorageTest(unittest.TestCase):
             'read_timeout': 60,
             'key_file': None,
         })
-        os.environ['AZURE_STORAGE_ACCOUNT'] = 'testAccount'
-        azure_storage = AzureStorage(config)
+        with patch.dict(os.environ, {'AZURE_STORAGE_ACCOUNT': 'testAccount'}):
+            azure_storage = AzureStorage(config)
         self.assertIsInstance(azure_storage.credentials, DefaultAzureCredential)
         # we need the account name for making the connection url
         self.assertEqual(
             'https://testAccount.blob.core.windows.net/',
             azure_storage.azure_blob_service_url
         )
->>>>>>> lastpickle/master
+
+    def test_managed_identity_with_explicit_url_does_not_require_account_name(self):
+        content = '{"identity_config": {"mi_res_id": "<managed_identity>"}, "blob_url": "https://custom.host/"}'
+        with tempfile.NamedTemporaryFile() as credentials_file:
+            credentials_file.write(content.encode())
+            credentials_file.flush()
+            storage = AzureStorage(self._make_config(credentials_file.name))
+
+            self.assertIsInstance(storage.credentials, ManagedIdentityCredential)
+            self.assertEqual('https://custom.host/', storage.azure_blob_service_url)
+
+    def test_list_blobs_skips_directory_placeholders(self):
+        with tempfile.NamedTemporaryFile() as credentials_file:
+            credentials_file.write(self.credentials_file_content.encode())
+            credentials_file.flush()
+            config = AttributeDict({
+                'region': 'region-from-config',
+                'storage_provider': 'azure_blobs',
+                'key_file': credentials_file.name,
+                'bucket_name': 'bucket-from-config',
+                'concurrent_transfers': '1',
+                'host': None,
+                'port': None,
+                'read_timeout': 60,
+            })
+            azure_storage = AzureStorage(config)
+            azure_storage.connect()
+
+            async def fake_list_blobs(name_starts_with=None, include=None, **kwargs):
+                for props in (
+                    # ADLS Gen2 / hierarchical-namespace directory marker: must be skipped
+                    AttributeDict({
+                        'name': 'some/dir/',
+                        'size': 0,
+                        'etag': 'etag1',
+                        'last_modified': None,
+                        'blob_tier': None,
+                        'metadata': {'hdi_isfolder': 'true'},
+                    }),
+                    # legitimately empty SSTable component (e.g. BTI Rows.db): must be kept
+                    AttributeDict({
+                        'name': 'some/dir/da-1-bti-Rows.db',
+                        'size': 0,
+                        'etag': 'etag2',
+                        'last_modified': None,
+                        'blob_tier': None,
+                        'metadata': {},
+                    }),
+                ):
+                    yield props
+
+            azure_storage.azure_container_client.list_blobs = fake_list_blobs
+
+            blobs = asyncio.run(azure_storage._list_blobs())
+
+            self.assertEqual(1, len(blobs))
+            self.assertEqual('some/dir/da-1-bti-Rows.db', blobs[0].name)
+
+    def _make_config(self, credentials_file_name, extra=None):
+        cfg = {
+            'region': 'us-east-1',
+            'storage_provider': 'azure_blobs',
+            'key_file': credentials_file_name,
+            'bucket_name': 'test-bucket',
+            'concurrent_transfers': '1',
+            'host': None,
+            'port': None,
+            'read_timeout': 60,
+            'storage_class': None,
+        }
+        if extra:
+            cfg.update(extra)
+        return AttributeDict(cfg)
+
+    def test_connect_uses_multipart_chunksize(self):
+        with tempfile.NamedTemporaryFile() as credentials_file:
+            credentials_file.write(self.credentials_file_content.encode())
+            credentials_file.flush()
+            config = self._make_config(credentials_file.name, {'multipart_chunksize': '8MB'})
+            storage = AzureStorage(config)
+
+            with patch('medusa.storage.azure_storage.BlobServiceClient') as mock_bsc:
+                mock_bsc.return_value.get_container_client.return_value = MagicMock()
+                storage.connect()
+
+            mock_bsc.assert_called_once()
+            _, kwargs = mock_bsc.call_args
+            self.assertEqual(8 * 1024 * 1024, kwargs['max_block_size'])
+            self.assertEqual(8 * 1024 * 1024, kwargs['max_chunk_get_size'])
+
+    def test_connect_uses_default_chunksize_when_not_configured(self):
+        with tempfile.NamedTemporaryFile() as credentials_file:
+            credentials_file.write(self.credentials_file_content.encode())
+            credentials_file.flush()
+            config = self._make_config(credentials_file.name)  # no multipart_chunksize
+            storage = AzureStorage(config)
+
+            with patch('medusa.storage.azure_storage.BlobServiceClient') as mock_bsc:
+                mock_bsc.return_value.get_container_client.return_value = MagicMock()
+                storage.connect()
+
+            _, kwargs = mock_bsc.call_args
+            self.assertEqual(4 * 1024 * 1024, kwargs['max_block_size'])
+            self.assertEqual(4 * 1024 * 1024, kwargs['max_chunk_get_size'])
+
+    def test_upload_blob_passes_chunk_size_to_file_chunks(self):
+        with tempfile.NamedTemporaryFile(delete=False) as tmp_file:
+            tmp_file.write(b'hello medusa')
+            tmp_file_name = tmp_file.name
+
+        with tempfile.NamedTemporaryFile() as credentials_file:
+            credentials_file.write(self.credentials_file_content.encode())
+            credentials_file.flush()
+            config = self._make_config(credentials_file.name, {'multipart_chunksize': '8MB'})
+            storage = AzureStorage(config)
+
+            # Fake blob properties returned after upload
+            mock_blob_props = MagicMock()
+            mock_blob_props.name = 'test-object'
+            mock_blob_props.size = 12
+            mock_blob_props.etag = '"abc123"'
+            mock_blob_props.last_modified = None
+            mock_blob_props.blob_tier = None
+            mock_blob_props.get.side_effect = lambda key, default=None: default
+
+            mock_blob_client = AsyncMock()
+            mock_blob_client.get_blob_properties = AsyncMock(return_value=mock_blob_props)
+
+            mock_container = AsyncMock()
+            mock_container.upload_blob = AsyncMock(return_value=mock_blob_client)
+            storage.azure_container_client = mock_container
+
+            with patch.object(AzureStorage, '_file_chunks') as mock_file_chunks:
+                # _file_chunks is an async generator; make it return a minimal one
+                async def _fake_chunks(*args, **kwargs):
+                    yield b'hello medusa'
+                mock_file_chunks.side_effect = _fake_chunks
+
+                asyncio.run(storage._upload_blob(tmp_file_name, 'test-object'))
+
+            mock_file_chunks.assert_called_once_with(
+                tmp_file_name, chunk_size=8 * 1024 * 1024
+            )
+
+    def test_upload_closes_source_when_consumer_stops(self):
+        for outcome in ('failure', 'cancellation', 'success'):
+            with self.subTest(outcome=outcome), tempfile.NamedTemporaryFile() as source:
+                source.write(b'abcdef')
+                source.flush()
+                storage = object.__new__(AzureStorage)
+                storage.config = self._make_config(None)
+                storage.multipart_chunksize_bytes = 1
+                streams = []
+
+                async def upload_blob(**kwargs):
+                    chunks = kwargs['data']
+                    await anext(chunks)
+                    if outcome == 'failure':
+                        raise OSError('upload failed after reading a chunk')
+                    if outcome == 'cancellation':
+                        raise asyncio.CancelledError()
+                    client = AsyncMock()
+                    client.get_blob_properties.return_value = AttributeDict({
+                        'name': 'dest', 'size': 6, 'etag': '"hash"',
+                    })
+                    return client
+
+                def track_open(*args, **kwargs):
+                    stream = open(*args, **kwargs)
+                    streams.append(stream)
+                    return stream
+
+                storage.azure_container_client = AsyncMock()
+                storage.azure_container_client.upload_blob.side_effect = upload_blob
+
+                async def check():
+                    try:
+                        # Exercise one attempt without retry delays.
+                        await AzureStorage._upload_blob.__wrapped__(storage, source.name, 'dest')
+                    except (OSError, asyncio.CancelledError):
+                        self.assertNotEqual('success', outcome)
+                    self.assertEqual(1, len(streams))
+                    self.assertTrue(streams[0].closed)
+
+                with patch('aiofiles.threadpool.sync_open', side_effect=track_open):
+                    asyncio.run(check())
+
+    def test_download_closes_destination_on_failure(self):
+        with tempfile.TemporaryDirectory() as dest:
+            storage = object.__new__(AzureStorage)
+            storage.config = self._make_config(None, {'multi_part_upload_threshold': '1MB'})
+            storage.read_timeout = 60
+            storage._stat_blob = AsyncMock(return_value=AttributeDict({'name': 'file.db', 'size': 1}))
+            streams = []
+
+            downloader = AsyncMock()
+            downloader.readinto.side_effect = OSError('download failed')
+            storage.azure_container_client = AsyncMock()
+            storage.azure_container_client.download_blob.return_value = downloader
+
+            original_sync_open = aiofiles.threadpool.sync_open
+
+            def track_open(*args, **kwargs):
+                stream = original_sync_open(*args, **kwargs)
+                streams.append(stream)
+                return stream
+
+            async def check():
+                with self.assertRaises(OSError):
+                    await AzureStorage._download_blob.__wrapped__(storage, 'file.db', dest)
+                self.assertEqual(1, len(streams))
+                self.assertTrue(streams[0].closed)
+
+            with patch('aiofiles.threadpool.sync_open', side_effect=track_open):
+                asyncio.run(check())
+
+    def test_suffixed_upload_restores_original_filename_and_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'nb-1-big-Data.db'
+            content = b'original SSTable contents'
+            source.write_bytes(content)
+            storage = object.__new__(AzureStorage)
+            storage.config = self._make_config(None, {'multi_part_upload_threshold': '20MB'})
+            storage.multipart_chunksize_bytes = 4
+            storage.read_timeout = 60
+            uploaded = {}
+
+            async def upload_blob(**kwargs):
+                uploaded['name'] = kwargs['name']
+                uploaded['data'] = b''.join([chunk async for chunk in kwargs['data']])
+                self.assertEqual(len(content), kwargs['length'])
+                props = AttributeDict({
+                    'name': kwargs['name'], 'size': len(content), 'etag': '"hash"',
+                    'last_modified': None, 'blob_tier': None,
+                })
+                client = AsyncMock()
+                client.get_blob_properties.return_value = props
+                return client
+
+            async def readinto(stream):
+                stream.write(uploaded['data'])
+
+            storage.azure_container_client = AsyncMock()
+            storage.azure_container_client.upload_blob.side_effect = upload_blob
+            downloader = AsyncMock()
+            downloader.readinto.side_effect = readinto
+            storage.azure_container_client.download_blob.return_value = downloader
+
+            async def roundtrip():
+                manifest_object = await AzureStorage._upload_blob.__wrapped__(
+                    storage, str(source), 'node/data/keyspace/table'
+                )
+                stored_name = Path(manifest_object.path).name
+                self.assertTrue(stored_name.startswith(source.name))
+                self.assertEqual(len(source.name) + 32, len(stored_name))
+                self.assertEqual(content, uploaded['data'])
+                storage._stat_blob = AsyncMock(return_value=AttributeDict({
+                    'name': manifest_object.path, 'size': manifest_object.size,
+                }))
+                destination = Path(directory) / 'restore'
+                await AzureStorage._download_blob.__wrapped__(
+                    storage, manifest_object.path, str(destination)
+                )
+                self.assertEqual(content, (destination / source.name).read_bytes())
+                self.assertEqual([source.name], [path.name for path in destination.iterdir()])
+
+            asyncio.run(roundtrip())

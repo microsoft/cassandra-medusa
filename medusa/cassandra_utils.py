@@ -17,6 +17,8 @@
 
 
 import fileinput
+import re
+import functools
 import itertools
 import logging
 import os
@@ -282,11 +284,25 @@ class CassandraConfigReader(object):
         return pathlib.Path(commitlog_directory)
 
     @property
+    def hints_directory(self):
+        hints_directory = self._config.get('hints_directory', '/var/lib/cassandra/hints')
+        if not hints_directory:
+            raise RuntimeError('hints_directory must be properly configured')
+        return pathlib.Path(hints_directory)
+
+    @property
     def saved_caches_directory(self):
         saved_caches_directory = self._config.get('saved_caches_directory', '/var/lib/cassandra/saved_caches')
         if not saved_caches_directory:
             raise RuntimeError('saved_caches_directory must be properly configured')
         return pathlib.Path(saved_caches_directory)
+
+    @property
+    def dse_metadata_directory(self):
+        # DSE adds this key to cassandra.yaml itself (not dse.yaml). Older DSE versions (eg 5.1, #826)
+        # don't have it at all, so callers must fall back to a guessed location when this is None.
+        metadata_directory = self._config.get('metadata_directory')
+        return pathlib.Path(metadata_directory) if metadata_directory else None
 
     @property
     def listen_address(self):
@@ -312,7 +328,12 @@ class CassandraConfigReader(object):
                 return self._config['ssl_storage_port']
             else:
                 # ssl_storage_port not specified, and found a version of c* 4+
-                if self._release_version is not None and Version(self._release_version) >= Version('4-a') and \
+                # Normalize bare major versions (e.g. "4") to "4.0" since cassandra.util.Version
+                # requires at least major.minor format.
+                release_ver = self._release_version
+                if release_ver is not None and re.match(r'^\d+$', release_ver):
+                    release_ver = release_ver + '.0'
+                if release_ver is not None and Version(release_ver) >= Version('4.0') and \
                         'storage_port' in self._config and self._config['storage_port'] is not None:
                     return self._config['storage_port']
                 return "7001"
@@ -378,10 +399,18 @@ class Cassandra(object):
         config_reader = CassandraConfigReader(cassandra_config.config_file, release_version)
         self._cassandra_config_file = cassandra_config.config_file
         self._root = config_reader.root
-        self._dse_root = self._root.parent
-        self._dse_metadata_folder = 'metadata'
+        dse_metadata_directory = config_reader.dse_metadata_directory
+        if dse_metadata_directory is not None:
+            self._dse_root = dse_metadata_directory.parent
+            self._dse_metadata_folder = dse_metadata_directory.name
+        else:
+            # metadata_directory isn't set in cassandra.yaml (older DSE, eg 5.1, #826) - guess its
+            # location next to the data directory, which holds for the common/default DSE layout.
+            self._dse_root = self._root.parent
+            self._dse_metadata_folder = 'metadata'
         self._commitlog_path = config_reader.commitlog_directory
         self._saved_caches_path = config_reader.saved_caches_directory
+        self._hints_path = config_reader.hints_directory
         self._hostname = contact_point if contact_point is not None else config_reader.listen_address
         self._storage_port = config_reader.storage_port
         self._native_port = config_reader.native_port
@@ -423,6 +452,10 @@ class Cassandra(object):
         return self._saved_caches_path
 
     @property
+    def hints_path(self):
+        return self._hints_path
+
+    @property
     def hostname(self):
         return self._hostname
 
@@ -461,11 +494,17 @@ class Cassandra(object):
                 session.execute(f"REBUILD SEARCH INDEX ON {fqtn}")
 
     @staticmethod
-    def _ignore_snapshots(folder, contents):
+    def _ignore_snapshots(metadata_folder, folder, contents):
         ignored = set()
-        if folder.endswith('metadata/snapshots'):
+        if folder.endswith(f'{metadata_folder}/snapshots'):
             logging.info(f'Ignoring {contents} in folder {folder}')
             for c in contents:
+                ignored.add(c)
+        # check for ephemeral files, such as transaction locks
+        # they are identified by containing a dot (eg metadata/nodes/local.txn)
+        for c in contents:
+            if '.txn' in c or '.old' in c:
+                logging.info(f'Ignoring {c} in folder {folder}')
                 ignored.add(c)
         return ignored
 
@@ -480,9 +519,14 @@ class Cassandra(object):
 
         tag = "{}{}".format(self.SNAPSHOT_PREFIX, backup_name)
         if not self.dse_snapshot_exists(tag):
-            src_path = self._dse_root / self._dse_metadata_folder
-            dst_path = self._dse_root / self._dse_metadata_folder / 'snapshots' / tag
-            shutil.copytree(src_path, dst_path, ignore=Cassandra._ignore_snapshots)
+            src_path = self.dse_metadata_path
+            if src_path.is_dir():
+                dst_path = src_path / 'snapshots' / tag
+                ignore = functools.partial(Cassandra._ignore_snapshots, self._dse_metadata_folder)
+                shutil.copytree(src_path, dst_path, ignore=ignore)
+            else:
+                # Not every DSE node has a metadata folder - warn instead of failing the backup.
+                logging.warning(f'No DSE metadata folder found at {src_path}, nothing to snapshot')
 
         return Cassandra.DseSnapshot(self, tag)
 
@@ -510,7 +554,8 @@ class Cassandra(object):
         def delete(self):
             dse_folder = self._parent._dse_metadata_folder
             dse_folder_path = self._parent._dse_root / dse_folder / 'snapshots' / self._tag
-            shutil.rmtree(dse_folder_path)
+            if dse_folder_path.is_dir():
+                shutil.rmtree(dse_folder_path)
 
         def __repr__(self):
             return '{}<{}>'.format(self.__class__.__qualname__, self._tag)
@@ -556,6 +601,21 @@ class Cassandra(object):
                     not in CqlSession.EXCLUDED_KEYSPACES)
             ]
 
+        def get_snapshot_time(self):
+            """
+            Returns the time (integer epoch seconds) at which this snapshot was frozen on the node,
+            or None if it cannot be determined (no snapshot dirs, or the mtime could not be read).
+
+            Rule: use the LATEST mtime of all snapshot dirs, so that the snapshotted SSTables hold
+            no data written after the returned value.
+            """
+            try:
+                mtimes = [snapshot_path.path.stat().st_mtime for snapshot_path in self.find_dirs()]
+            except OSError as e:
+                logging.warning('Could not read the snapshot time of snapshot {}: {}'.format(self._tag, e))
+                return None
+            return int(max(mtimes)) if mtimes else None
+
         def delete(self):
             self._parent.delete_snapshot(self._tag)
 
@@ -593,8 +653,8 @@ class Cassandra(object):
         return False
 
     def dse_snapshot_exists(self, tag):
-        # dse files live one directory up from the data folder
-        # the root field should point to the data directory as defined in the cassandra.yaml
+        # _dse_root is metadata_directory's parent (from cassandra.yaml) when set, otherwise a guess
+        # based on the data directory - see Cassandra.__init__.
         for snapshot in self._dse_root.glob(self.DSE_SNAPSHOT_PATTERN.format('*')):
             if snapshot.is_dir() and snapshot.name == tag:
                 return True

@@ -1,5 +1,103 @@
 ## Change Log
 
+### 0.32.0 (2026-12-02) 16:00 +00:00
+
+Regular changes:
+- Add Python 3.13 and 3.14 support (3.15 is not available on the GHA workers yet) (#1018) (@rzvoncek)
+- Faster integration tests (#1090) (@rzvoncek)
+- Add --remote and --fqdn placement to single-node restore docs (#1071) (@Fusilladin)
+- Bound memory of backup listing and purge: read one manifest at a time (#1045) (@smatvienko-tb)
+- Tolerate missing StorageClass in S3 ListObjects responses (#1019) (@andi9310)
+- Remove hints before restoring data (#1074) (@ShreyashD333)
+- Run Medusa under tini so the container stops on SIGTERM (#1076) (@rzvoncek)
+
+Point In Time Restore feature: 
+- PITR guide document (#1091) (@ShreyashD333)
+- Regression check when pitr is disabled (#1088) (@ShreyashD333)
+- allow pitr replay with archiving disabled, including out-of-place targets with pitr unset (#1087) (@artsiom-bukhautsou)
+- PITR: fix sidecar crashloop when the commitlog directory does not exist yet (#1084) (@rzvoncek)
+- PITR: use mv instead of cp for restore_command (#1081) (@rzvoncek)
+- E2E integration test for PITR feature (#1072) (@ShreyashD333)
+- implement PITR-10 restore entrypoint (#1069) (@artsiom-bukhautsou)
+- PITR-16: Prometheus metrics for the commitlog archiver (with optional TLS) (#1058) (@burmanm)
+- Implement PreparePITRRestore RPC (#1065) (@ShreyashD333)
+- Add commitlogs to purge logic (#1054) (@rzvoncek)
+- PITR-07: Implement pure PITR restore logic (#1059) (@gmanojDS)
+- PITR-09: Restore each node from its assigned base backup (#1057) (@artsiom-bukhautsou)
+- PITR-04/06: CommitLogArchiver thread and GetCommitLogArchiveStatus RPC (#1056) (@burmanm)
+- PITR-05: Add PITR RPCs to medusa.proto and regenerate stubs (#1052) (@gmanojDS)
+- Add snapshot_time during backup and expose on node backup / cluster backup (#1050) (@ShreyashD333)
+- Add PITR configuration section with safe defaults (#1051) (@artsiom-bukhautsou)
+- Create design doc for point in time recovery (#1002) (@adejanovski)
+
+Version bumps: 
+- Bump pyasn1 and dnspython (CVE fixes) (#1068) (@gmanojDS)
+- Bump dnspython from 2.9.0 to 2.9.2 (#1064) (@dependabot)
+- Bump pyasn1 from 0.6.4 to 0.6.5 (#1053) (@dependabot)
+- Bump setuptools from 83.0.0 to 84.1.0 (#1042) (@dependabot)
+
+### 0.31.1 (2026-10-30) 16:00 +00:00
+
+- Version bumps to fix CVEs (#1041) (@rzvoncek)
+
+### 0.31.0 (2026-10-21) 16:00 +00:00
+
+- Bump certifi from 2026.2.25 to 2026.10.19 (#1016) (@dependabot)
+- Bump multidict from 6.7.1 to 6.9.1 (#1012) (@dependabot)
+- Bump aiohttp from 3.14.3 to 3.14.4 (#1011) (@dependabot)
+- Drop Python 3.10 supprt (#1015) (@rzvoncek)
+- Log the backup name and mode when a backup completes (#1009) (@Ranexia04)
+- Mask the nodetool password in logged commands (#1008) (@sankalpsthakur)
+- Bump pyjwt from 2.13.0 to 2.15.0 (#1007) (@dependabot)
+- Bump virtualenv from 21.2.4 to 21.7.13 (#1006) (@dependabot)
+- Bump urllib3 from 2.7.0 to 2.8.0 (#1005) (@dependabot)
+- handle missing md5Hash in GCS responses when CMEK is enabled (#1000) (@artsiom-bukhautsou)
+- Return ITs against IBM storage (#991) (@rzvoncek)
+- Fix minio ITs - use mc docker instead of binary (#999) (@rzvoncek)
+- Exclude the unexpected nodes in backup summary for startTime, totalSize and totalObjects (#987) (@ShreyashD333)
+- Ensure failing async operations with Azure close all FDs (#990) (@burmanm)
+
+
+### 0.30.0 (2026-08-06) 16:00 +00:00
+
+- Configurable multipart chunks (#979) (@rzvoncek)
+- Parallelize MD5 checksum comparison and add debug progress logging (#972) (@arodrime)
+- Fix verify and purge: zero-byte SSTable components and multipart ETag crash (#971) (@arodrime)
+- Fix GetBackups error response status field (#968) (@fuqi1001)
+- Fix backup summary node accounting for unexpected node backups (#966) (@ISemene4kaI)
+- Bump pyjwt from 2.12.0 to 2.13.0 (#962) (@dependabot)
+- Bump pyasn1 from 0.6.3 to 0.6.4 (#975) (@dependabot)
+- Bump setuptools from 78.1.1 to 83.0.0 (#976) (@dependabot)
+- Bump aiohttp from 3.13.4 to 3.14.3 (#980) (@dependabot)
+- Fix S3 upload regressions from the libcloud→boto3 transition (connection pool, threshold mismatch, chunk size, parallelism, S3-compatible fix) (#969) (@arodrime)
+- Enable ITs with S3 on master (#977) (@rzvoncek)
+
+### 0.29.1 (2026-07-07) 16:00 +00:00
+
+- Pin msgpack to address CVEs (#970) (@rzvoncek)
+- Bump pyOpenSSL and cryptography to address CVEs (#967) (@rzvoncek)
+
+### 0.29.0 (2026-06-02) 16:00 +00:00
+
+- Fix Azure upload seek error by passing AsyncIterable to upload_blob (@Ranexia04)
+- Bump dependencies to limit CVEs (@rzvoncek)
+- Bump idna from 3.11 to 3.15 (@dependabot)
+
+### 0.28.0 (2026/04/17) 16:00 +00:00
+
+- Bump parallel-ssh to 2.14.0 to better handle disconnections (@Skunnyk)
+- Feature: Implement concurrent_transfers for GCS storage (@andyfoston)
+- Bump aiohttp from 3.13.3 to 3.13.4 (@pauloricardomg)
+- Bump requests from 2.32.4 to 2.33.0 (@dependabot)
+- Bump requests from 2.32.4 to 2.33.0 (@dependabot)
+- Fix the backups for DSE 5.1 clusters, broken since version 0.17.0 (@alberto-bortolan)
+- Fix tenacity wait_fixed values still in milliseconds for S3 and Azure (@idleyoungman)
+- medusa-example.ini: add reference to nodetool_executable (@tobast)
+- Fix forgotten conflict in pyproject.toml (@rzvoncek)
+
+### 0.27.1 (2026/04/03) 05:27 +00:00
+- Fix CVEs (@adejanovski)
+
 ### 0.27.0 (2026/01/07) 16:00 +00:00
 - Bump aiohttp from 3.12.14 to 3.13.3 (@dependabot)
 - Bump urllib3 from 2.5.0 to 2.6.0 (@dependabot)

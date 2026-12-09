@@ -30,7 +30,8 @@ StorageConfig = collections.namedtuple(
     'StorageConfig',
     ['bucket_name', 'key_file', 'prefix', 'fqdn', 'host_file_separator', 'storage_provider', 'storage_class',
      'base_path', 'max_backup_age', 'max_backup_count', 'api_profile', 'transfer_max_bandwidth',
-     'concurrent_transfers', 'multi_part_upload_threshold', 'multipart_chunksize', 'host', 'region', 'port', 'secure',
+     'concurrent_transfers', 'multi_part_upload_threshold', 'multipart_chunksize', 'multipart_max_concurrency',
+     'host', 'region', 'port', 'secure',
      'ssl_verify', 'aws_cli_path', 'kms_id', 'sse_c_key', 'backup_grace_period_in_days', 'use_sudo_for_restore',
      'k8s_mode', 'read_timeout', 's3_addressing_style']
 )
@@ -52,20 +53,22 @@ SSHConfig = collections.namedtuple(
 
 ChecksConfig = collections.namedtuple(
     'ChecksConfig',
-    ['health_check', 'query', 'expected_rows', 'expected_result', 'enable_md5_checks']
+    ['health_check', 'query', 'expected_rows', 'expected_result', 'enable_md5_checks', 'md5_check_concurrency']
 )
 
 MonitoringConfig = collections.namedtuple(
     'MonitoringConfig',
-    ['monitoring_provider', 'send_backup_name_tag']
+    ['monitoring_provider', 'send_backup_name_tag', 'prometheus_port', 'prometheus_address',
+     'prometheus_tls_cert', 'prometheus_tls_key', 'prometheus_ca_cert']
 )
 
 MedusaConfig = collections.namedtuple(
     'MedusaConfig',
     [
         'file_path',  # Store a specific config file path, None for default file
-        'storage', 'cassandra', 'ssh', 'checks', 'monitoring', 'logging', 'grpc', 'kubernetes'
-    ]
+        'storage', 'cassandra', 'ssh', 'checks', 'monitoring', 'logging', 'grpc', 'kubernetes', 'pitr'
+    ],
+    defaults=[None]
 )
 
 LoggingConfig = collections.namedtuple(
@@ -83,6 +86,12 @@ KubernetesConfig = collections.namedtuple(
     ['enabled', 'cassandra_url', 'use_mgmt_api', 'ca_cert', 'tls_cert', 'tls_key']
 )
 
+PitrConfig = collections.namedtuple(
+    'PitrConfig',
+    ['enabled', 'commitlog_archive_interval_seconds', 'commitlog_spool_dir', 'commitlog_staging_dir',
+     'commitlog_restore_grace_period_seconds']
+)
+
 CONFIG_SECTIONS = {
     'storage': StorageConfig,
     'cassandra': CassandraConfig,
@@ -91,11 +100,22 @@ CONFIG_SECTIONS = {
     'monitoring': MonitoringConfig,
     'logging': LoggingConfig,
     'grpc': GrpcConfig,
-    'kubernetes': KubernetesConfig
+    'kubernetes': KubernetesConfig,
+    'pitr': PitrConfig
 }
 
 DEFAULT_CONFIGURATION_PATH = pathlib.Path('/etc/medusa/medusa.ini')
 DEFAULT_GRPC_PORT = 50051
+
+
+def is_pitr_enabled(config):
+    """
+    PITR is off unless [pitr] enabled = true. A config without a [pitr] section/field counts as off.
+    """
+    pitr_config = getattr(config, 'pitr', None)
+    if pitr_config is None:
+        return False
+    return evaluate_boolean(getattr(pitr_config, 'enabled', False))
 
 
 def _build_default_config():
@@ -112,7 +132,7 @@ def _build_default_config():
         'api_profile': '',
         'transfer_max_bandwidth': '50MB/s',
         'concurrent_transfers': '1',
-        'multi_part_upload_threshold': str(20 * 1024 * 1024),
+        'multi_part_upload_threshold': '20MB',
         'secure': 'True',
         'ssl_verify': 'False',      # False until we work out how to specify custom certs
         'aws_cli_path': 'aws',
@@ -121,6 +141,7 @@ def _build_default_config():
         'backup_grace_period_in_days': 10,
         'use_sudo_for_restore': 'True',
         'multipart_chunksize': '50MB',
+        'multipart_max_concurrency': '4',
         's3_addressing_style': 'auto',
     }
 
@@ -163,12 +184,20 @@ def _build_default_config():
         'query': '',
         'expected_rows': '0',
         'expected_result': '',
-        'enable_md5_checks': 'false'
+        'enable_md5_checks': 'false',
+        'md5_check_concurrency': '1'
     }
 
     config['monitoring'] = {
         'monitoring_provider': 'None',
-        'send_backup_name_tag': 'False'
+        'send_backup_name_tag': 'False',
+        # empty: the gRPC server does not start the Prometheus /metrics endpoint
+        'prometheus_port': '',
+        'prometheus_address': '0.0.0.0',
+        # both set: HTTPS; prometheus_ca_cert set as well: client certificates required
+        'prometheus_tls_cert': '',
+        'prometheus_tls_key': '',
+        'prometheus_ca_cert': ''
     }
 
     config['grpc'] = {
@@ -185,6 +214,14 @@ def _build_default_config():
         'ca_cert': '',
         'tls_cert': '',
         'tls_key': ''
+    }
+
+    config['pitr'] = {
+        'enabled': 'false',
+        'commitlog_archive_interval_seconds': '60',
+        'commitlog_spool_dir': '/var/lib/cassandra/commitlog_spool_dir',
+        'commitlog_staging_dir': '/var/lib/cassandra/medusa_commitlog_staging',
+        'commitlog_restore_grace_period_seconds': '3600'
     }
     return config
 
@@ -228,6 +265,8 @@ def _override_config_with_args(config, args):
         if config_section == 'DEFAULT':
             continue
         settings = CONFIG_SECTIONS[config_section]._fields
+        if config_section == 'pitr':
+            settings = [field for field in settings if field != 'enabled']
         config.read_dict({config_section: {
             key: value
             for key, value in _zip_fields_with_arg_values(settings, args)
@@ -353,7 +392,8 @@ def load_config(args, config_file):
         monitoring=_namedtuple_from_dict(MonitoringConfig, config['monitoring']),
         logging=_namedtuple_from_dict(LoggingConfig, config['logging']),
         grpc=_namedtuple_from_dict(GrpcConfig, config['grpc']),
-        kubernetes=_namedtuple_from_dict(KubernetesConfig, config['kubernetes'])
+        kubernetes=_namedtuple_from_dict(KubernetesConfig, config['kubernetes']),
+        pitr=_namedtuple_from_dict(PitrConfig, config['pitr'])
     )
 
     for field in ['bucket_name', 'storage_provider']:

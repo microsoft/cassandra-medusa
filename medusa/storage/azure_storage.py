@@ -16,12 +16,14 @@
 
 import base64
 import collections
+from contextlib import aclosing
 import io
 import json
 import logging
 import os
 import pathlib
 import typing as t
+
 import aiofiles
 
 from azure.identity import ManagedIdentityCredential
@@ -44,34 +46,50 @@ class AzureStorage(AbstractStorage):
 
     def __init__(self, config):
 
-        credentials_file = Path(config.key_file).expanduser()
-        with open(credentials_file, "r") as f:
-            credentials_dict = json.loads(f.read())
+        if config.key_file is not None:
+            credentials_file = Path(config.key_file).expanduser()
+            logging.debug(f"Loading identity from credentials file: {credentials_file.absolute()}")
+            with open(credentials_file, "r") as f:
+                credentials_dict = json.loads(f.read())
 
-        if "identity_config" in credentials_dict:
-            self.credentials = ManagedIdentityCredential(
-                identity_config=credentials_dict["identity_config"]
-            )
+            if "identity_config" in credentials_dict:
+                self.credentials = ManagedIdentityCredential(
+                    identity_config=credentials_dict["identity_config"]
+                )
+            else:
+                self.credentials = AzureNamedKeyCredential(
+                    name=credentials_dict["storage_account"],
+                    key=credentials_dict["key"]
+                )
+            if "blob_url" in credentials_dict:
+                self.azure_blob_service_url = credentials_dict["blob_url"]
+            else:
+                self.account_name = credentials_dict["storage_account"]
+                self.azure_blob_service_url = self._make_blob_service_url(self.account_name, config)
         else:
-            self.credentials = AzureNamedKeyCredential(
-                name=credentials_dict["storage_account"],
-                key=credentials_dict["key"]
-            )
+            logging.debug("No credentials file specified, using DefaultAzureCredential")
+            self.credentials = DefaultAzureCredential()
+            self.account_name = os.environ.get('AZURE_STORAGE_ACCOUNT', None)
+            if self.account_name is None:
+                raise ValueError("No Azure storage account name specified in AZURE_STORAGE_ACCOUNT env variable")
+            self.azure_blob_service_url = self._make_blob_service_url(self.account_name, config)
 
         self.bucket_name = config.bucket_name
-        self.read_timeout = int(config.read_timeout) if 'read_timeout' in dir(config) and config.read_timeout else None
-
-
-        if "blob_url" in credentials_dict:
-            self.azure_blob_service_url = credentials_dict["blob_url"]
-        else:
-            self.azure_blob_service_url = self._make_blob_service_url(credentials_dict["storage_account"], config)
 
         # disable chatty loggers
         logging.getLogger('azure.core.pipeline.policies.http_logging_policy').setLevel(logging.WARNING)
         logging.getLogger('chardet.universaldetector').setLevel(logging.WARNING)
 
         self.read_timeout = int(config.read_timeout) if 'read_timeout' in dir(config) and config.read_timeout else None
+
+        multipart_chunksize = config.get('multipart_chunksize') \
+            if hasattr(config, 'get') else config.multipart_chunksize \
+            if 'multipart_chunksize' in dir(config) else None
+        if multipart_chunksize:
+            self.multipart_chunksize_bytes = AbstractStorage._human_size_to_bytes(multipart_chunksize)
+        else:
+            self.multipart_chunksize_bytes = 4 * 1024 * 1024
+        logging.debug('Azure block size: {} bytes'.format(self.multipart_chunksize_bytes))
 
         super().__init__(config)
 
@@ -87,7 +105,10 @@ class AzureStorage(AbstractStorage):
         self.azure_blob_service = BlobServiceClient(
             account_url=self.azure_blob_service_url,
             credential=self.credentials,
-            max_block_size=4 * 1024 * 1024,        # 50k 20 MB chunks gives ~1 TB max file size
+            # max_block_size is for uploads, the other one is for downloads
+            # this is library specific, other storage providers have different interface altogether
+            max_block_size=self.multipart_chunksize_bytes,
+            max_chunk_get_size=self.multipart_chunksize_bytes,
         )
         self.azure_container_client = self.azure_blob_service.get_container_client(self.bucket_name)
 
@@ -104,8 +125,14 @@ class AzureStorage(AbstractStorage):
         blobs = []
         async for b_props in self.azure_container_client.list_blobs(
                 name_starts_with=str(prefix),
+                include=['metadata'],
                 timeout=self.read_timeout
         ):
+            # Directory placeholder blobs (hierarchical namespace accounts, tools like rclone)
+            # are 0-byte blobs tagged with this metadata key. They aren't real SSTable content
+            # and would otherwise show up as spurious entries in listings. See #595.
+            if (b_props.metadata or {}).get('hdi_isfolder', '').lower() == 'true':
+                continue
             blobs.append(AbstractBlob(
                 b_props.name,
                 b_props.size,
@@ -161,7 +188,7 @@ class AzureStorage(AbstractStorage):
         file_path = AbstractStorage.path_maybe_with_parent(dest, src_path)
         file_path = medusa.utils.remove_suffix(file_path)
 
-        if blob.size < int(self.config.multi_part_upload_threshold):
+        if blob.size < AbstractStorage._human_size_to_bytes(str(self.config.multi_part_upload_threshold)):
             workers = 1
         else:
             workers = int(self.config.concurrent_transfers)
@@ -178,7 +205,8 @@ class AzureStorage(AbstractStorage):
             timeout=self.read_timeout,
         )
         Path(file_path).parent.mkdir(parents=True, exist_ok=True)
-        await downloader.readinto(open(file_path, "wb"))
+        async with aiofiles.open(file_path, "wb") as f:
+            await downloader.readinto(f._file)
 
     async def _stat_blob(self, object_key: str) -> AbstractBlob:
 
@@ -196,6 +224,15 @@ class AzureStorage(AbstractStorage):
             blob_properties.blob_tier
         )
 
+    @staticmethod
+    async def _file_chunks(path: str, chunk_size: int = 4 * 1024 * 1024) -> t.AsyncIterator[bytes]:
+        async with aiofiles.open(path, "rb") as f:
+            while True:
+                chunk = await f.read(chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+
     @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
     async def _upload_blob(self, src: str, dest: str) -> ManifestObject:
         src_path = Path(src)
@@ -211,10 +248,12 @@ class AzureStorage(AbstractStorage):
             )
         )
         storage_class = self.get_storage_class()
-        async with aiofiles.open(src, "rb") as data:
+
+        async with aclosing(self._file_chunks(src, chunk_size=self.multipart_chunksize_bytes)) as chunks:
             blob_client = await self.azure_container_client.upload_blob(
                 name=object_key,
-                data=data,
+                data=chunks,
+                length=file_size,
                 overwrite=True,
                 max_concurrency=16,
                 standard_blob_tier=StandardBlobTier(storage_class.capitalize()) if storage_class else None,
@@ -239,7 +278,7 @@ class AzureStorage(AbstractStorage):
         )
         return await downloader.readall()
 
-    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5000))
+    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
     async def _delete_object(self, obj: AbstractBlob):
         await self.azure_container_client.delete_blob(obj.name, delete_snapshots='include')
 
@@ -264,7 +303,8 @@ class AzureStorage(AbstractStorage):
         )
 
     @staticmethod
-    def file_matches_storage(src: pathlib.Path, cached_item: ManifestObject, threshold=None, enable_md5_checks=False):
+    def file_matches_storage(src: pathlib.Path, cached_item: ManifestObject, threshold=None, enable_md5_checks=False,
+                             chunk_size=None):
         return AzureStorage.compare_with_manifest(
             actual_size=src.stat().st_size,
             size_in_manifest=cached_item.size,

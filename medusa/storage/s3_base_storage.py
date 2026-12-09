@@ -122,6 +122,7 @@ class S3BaseStorage(AbstractStorage):
 
         self.connection_extra_args = self._make_connection_arguments(config)
         self.transfer_config = self._make_transfer_config(config)
+        logging.debug('S3 multipart chunk size: {} bytes'.format(self.transfer_config.multipart_chunksize))
 
         self.executor = concurrent.futures.ThreadPoolExecutor(int(config.concurrent_transfers))
 
@@ -136,9 +137,10 @@ class S3BaseStorage(AbstractStorage):
             )
         )
 
-        # make the pool size double of what we will have going on
-        # helps urllib (used by boto) to reuse connections better and not WARN us about evicting connections
-        max_pool_size = int(self.config.concurrent_transfers) * 2
+        # pool must cover all threads boto can open: concurrent_transfers files * max_concurrency chunks each,
+        # plus headroom for incidental calls sharing the same pool (head_object, list_blobs, manifest uploads...)
+        multipart_max_concurrency = int(self.config.multipart_max_concurrency or 4)
+        max_pool_size = int(self.config.concurrent_transfers) * multipart_max_concurrency + 10
 
         boto_config = Config(
             region_name=self.credentials.region,
@@ -146,6 +148,12 @@ class S3BaseStorage(AbstractStorage):
             max_pool_connections=max_pool_size,
             read_timeout=self.read_timeout,
             s3={'addressing_style': self.config.s3_addressing_style},
+            # botocore >= 1.36 defaults to always sending flexible checksums (CRC32/CRC64) using
+            # chunked transfer encoding, which most S3-compatible stores (Cleversafe, Ceph, MinIO...)
+            # don't support and reject with XAmzContentSHA256Mismatch. Only compute/validate them
+            # when the S3 API actually requires it.
+            request_checksum_calculation='when_required',
+            response_checksum_validation='when_required',
         )
         if self.credentials.access_key_id is not None:
             self.s3_client = boto3.client(
@@ -177,14 +185,16 @@ class S3BaseStorage(AbstractStorage):
         host = config.host
         port = config.port
 
-        if self.storage_provider != 's3_compatible':
+        if self.storage_provider not in ('s3_compatible', 'ibm_storage'):
             # when we're dealing with regular AWS, we don't need anything extra
             return {}
         else:
             # we're dealing with a custom s3 compatible storage, so we need to craft the URL
             protocol = 'https' if secure.lower() == 'true' else 'http'
-            port = '' if port is None else str(port)
-            s3_url = '{}://{}:{}'.format(protocol, host, port)
+            if port is None:
+                s3_url = '{}://{}'.format(protocol, host)
+            else:
+                s3_url = '{}://{}:{}'.format(protocol, host, port)
             return {
                 'endpoint_url': s3_url,
                 'verify': ssl_verify.lower() == 'true'
@@ -194,10 +204,15 @@ class S3BaseStorage(AbstractStorage):
 
         transfer_max_bandwidth = config.transfer_max_bandwidth or None
         multipart_chunksize = config.multipart_chunksize or None
+        multipart_max_concurrency = int(config.multipart_max_concurrency or 4)
+        multipart_threshold = (
+            AbstractStorage._human_size_to_bytes(str(config.multi_part_upload_threshold))
+            if config.multi_part_upload_threshold else 20 * 1024 * 1024
+        )
 
-        # we hard-code this one because the parallelism is for now applied to chunking the files
         transfer_config = {
-            'max_concurrency': 4
+            'max_concurrency': multipart_max_concurrency,
+            'multipart_threshold': multipart_threshold,
         }
 
         if transfer_max_bandwidth is not None:
@@ -220,7 +235,7 @@ class S3BaseStorage(AbstractStorage):
 
         if config.region and config.region != "default":
             session.set_config_variable('region', config.region)
-        elif config.storage_provider not in ['s3', 's3_compatible'] and config.region == "default":
+        elif config.storage_provider not in ['s3', 's3_compatible', 'ibm_storage'] and config.region == "default":
             session.set_config_variable('region', S3BaseStorage._region_from_provider_name(config.storage_provider))
         else:
             session.set_config_variable('region', "us-east-1")
@@ -263,11 +278,11 @@ class S3BaseStorage(AbstractStorage):
 
         for o in response.get('Contents', []):
             obj_hash = o['ETag'].replace('"', '')
-            blobs.append(AbstractBlob(o['Key'], o['Size'], obj_hash, o['LastModified'], o['StorageClass']))
+            blobs.append(AbstractBlob(o['Key'], o['Size'], obj_hash, o['LastModified'], o.get('StorageClass')))
 
         return blobs
 
-    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5000))
+    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
     async def _upload_object(self, data: io.BytesIO, object_key: str, headers: t.Dict[str, str]) -> AbstractBlob:
 
         extra_args = {}
@@ -304,7 +319,7 @@ class S3BaseStorage(AbstractStorage):
         blob = await self._stat_blob(object_key)
         return blob
 
-    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5000))
+    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
     async def _download_blob(self, src: str, dest: str):
         # boto has a connection pool, but it does not support the asyncio API
         # so we make things ugly and submit the whole download as a task to an executor
@@ -376,7 +391,7 @@ class S3BaseStorage(AbstractStorage):
         item_hash = resp['ETag'].replace('"', '')
         return AbstractBlob(key, int(resp['ContentLength']), item_hash, resp['LastModified'], None)
 
-    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5000))
+    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
     async def _upload_blob(self, src: str, dest: str) -> ManifestObject:
         src_path = Path(src)
 
@@ -444,7 +459,7 @@ class S3BaseStorage(AbstractStorage):
 
         return self.s3_client.get_object(Bucket=self.bucket_name, Key=blob.name, **extra_args)['Body'].read()
 
-    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5000))
+    @retry(stop=stop_after_attempt(MAX_UP_DOWN_LOAD_RETRIES), wait=wait_fixed(5))
     async def _delete_object(self, obj: AbstractBlob):
         self.s3_client.delete_object(
             Bucket=self.bucket_name,
@@ -492,15 +507,17 @@ class S3BaseStorage(AbstractStorage):
         )
 
     @staticmethod
-    def file_matches_storage(src: pathlib.Path, cached_item: ManifestObject, threshold=None, enable_md5_checks=False):
+    def file_matches_storage(src: pathlib.Path, cached_item: ManifestObject, threshold=None, enable_md5_checks=False,
+                             chunk_size=None):
 
-        threshold = int(threshold) if threshold else -1
+        threshold = AbstractStorage._human_size_to_bytes(str(threshold)) if threshold else -1
 
         # single or multi part md5 hash. Used by Azure and S3 uploads.
         if not enable_md5_checks:
             md5_hash = None
         elif src.stat().st_size >= threshold > 0:
-            md5_hash = AbstractStorage.md5_multipart(src)
+            chunk_size_bytes = AbstractStorage._human_size_to_bytes(chunk_size) if chunk_size else None
+            md5_hash = AbstractStorage.md5_multipart(src, chunk_size_bytes)
         else:
             md5_hash = AbstractStorage.generate_md5_hash(src)
 
@@ -524,7 +541,9 @@ class S3BaseStorage(AbstractStorage):
         else:
             threshold = int(threshold)
 
-        if actual_size >= threshold > 0 or "-" in hash_in_manifest:
+        # a dash in an S3 ETag is only ever produced by a multipart upload, so it's a reliable
+        # signal regardless of what the manifest recorded or what threshold is configured now
+        if actual_size >= threshold > 0 or "-" in hash_in_manifest or "-" in actual_hash:
             multipart = True
         else:
             multipart = False
